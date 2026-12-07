@@ -15,6 +15,12 @@ document written for its own topic.
 
 All skills share one knowledge base, so researching a repo finds X posts and videos on the same topic together.
 
+Each item is stored once and reused by every repo. Triage is per repo (`~/.x-knowledge/reviews.jsonl`):
+`new`, `relevant`, `applied`, `rejected` or `later` (with a date), plus when it was reviewed and last seen.
+A post rejected in one repo still shows up in the others, and a post applied in one repo is flagged and
+ranked first when another repo researches the same topic. Repos are identified by their git remote, so
+clones and worktrees share their triage.
+
 ## Install
 
 ```bash

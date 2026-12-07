@@ -5,17 +5,29 @@ Storage: one JSON object per line in $X_KB_DIR/posts.jsonl (default ~/.x-knowled
 Each post is keyed by its status URL; re-ingesting merges new fields and never
 drops existing ones.
 
+Reviews live next to it in reviews.jsonl, one per (project, post): a post is stored
+once and reused by every project, while each project keeps its own status
+(new, relevant, applied, rejected, later), note and dates. The project is
+--project, else the git remote of the current directory (owner/repo), else its
+folder name.
+
 Commands:
   ingest FILE --source NAME   merge a JSON array of scraped posts
   resolve [--pattern P]       expand short links (t.co by default) to their final URL
   enrich URL FILE             attach detail (thread, repos, verdict, topics) to a post
-  search TERM [TERM ...]      rank posts by matching terms (text, card, links, details)
+  search TERM [TERM ...]      rank posts by matching terms (text, card, links, details);
+                              hides this project's rejects, flags posts applied elsewhere
+                              and records when each shown post was last seen
+  review URL --status S       set this project's status (--note, --until for later)
+  inbox                       this project's posts to triage: new, relevant, due later
+  used URL                    every project that reviewed a post, with its status
   topics                      count enriched posts per topic
   stats                       count posts per source
 """
 import argparse
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -26,10 +38,75 @@ from pathlib import Path
 MERGED_KEYS = {"url", "links", "sources"}
 
 
-def kb_path():
+STATUSES = ("new", "relevant", "applied", "rejected", "later")
+TRIAGE = ("new", "relevant")
+
+
+def kb_dir():
     base = Path(os.environ.get("X_KB_DIR", Path.home() / ".x-knowledge"))
     base.mkdir(parents=True, exist_ok=True)
-    return base / "posts.jsonl"
+    return base
+
+
+def kb_path():
+    return kb_dir() / "posts.jsonl"
+
+
+def reviews_path():
+    return kb_dir() / "reviews.jsonl"
+
+
+def load_reviews():
+    path = reviews_path()
+    reviews = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                review = json.loads(line)
+                reviews[(review["project"], review["url"])] = review
+    return reviews
+
+
+def save_reviews(reviews):
+    path = reviews_path()
+    tmp = path.with_suffix(".jsonl.tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        for review in reviews.values():
+            handle.write(json.dumps(review, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def _git(*args):
+    result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def remote_name(remote):
+    """owner/repo from an https or scp-style git remote URL."""
+    path = remote.rstrip("/")
+    if path.endswith(".git"):
+        path = path[: -len(".git")]
+    if "://" in path:
+        path = urllib.parse.urlparse(path).path
+    elif ":" in path:
+        path = path.split(":", 1)[1]
+    parts = [part for part in path.split("/") if part]
+    return "/".join(parts[-2:])
+
+
+def project_name(explicit):
+    """--project, else the current directory's git remote, else its folder name."""
+    if explicit:
+        return explicit
+    remote = _git("remote", "get-url", "origin")
+    if remote:
+        return remote_name(remote)
+    top = _git("rev-parse", "--show-toplevel")
+    return Path(top).name if top else Path.cwd().name
+
+
+def today():
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 def load():
@@ -154,21 +231,101 @@ def haystack(post):
     return " ".join(parts).lower()
 
 
+def snippet(post):
+    return " ".join(post.get("text", "").split())[:200]
+
+
+def applied_elsewhere(reviews, url, project):
+    return sorted(
+        p for (p, u), review in reviews.items()
+        if u == url and p != project and review["status"] == "applied"
+    )
+
+
 def cmd_search(args):
+    project = project_name(args.project)
+    reviews = load_reviews()
     terms = [term.lower() for term in args.terms]
     ranked = []
     for post in load().values():
+        own = reviews.get((project, post["url"]))
+        if own and own["status"] == "rejected":
+            continue
         text = haystack(post)
         score = sum(text.count(term) for term in terms)
         hits = sum(1 for term in terms if term in text)
         if hits:
-            ranked.append((hits, score, post))
-    ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
-    for hits, score, post in ranked[: args.limit]:
-        flag = " [enriched]" if post.get("details") else ""
-        snippet = " ".join(post.get("text", "").split())[:200]
-        print(f"{hits}/{len(terms)} {post['url']}{flag}\n    {snippet}")
+            elsewhere = applied_elsewhere(reviews, post["url"], project)
+            ranked.append((hits, bool(elsewhere), score, post, own, elsewhere))
+    # Matched terms first; among equals, a post another project already applied wins.
+    ranked.sort(key=lambda entry: entry[:3], reverse=True)
+    stamp = now()
+    for hits, _, _, post, own, elsewhere in ranked[: args.limit]:
+        flags = []
+        if post.get("details"):
+            flags.append("[enriched]")
+        if own and own["status"] != "new":
+            until = f" until {own['until']}" if own.get("until") else ""
+            flags.append(f"[{own['status']}{until}]")
+        if elsewhere:
+            flags.append(f"[applied in {', '.join(elsewhere)}]")
+        flag = "".join(f" {f}" for f in flags)
+        print(f"{hits}/{len(terms)} {post['url']}{flag}\n    {snippet(post)}")
+        review = own or {"url": post["url"], "project": project, "status": "new", "reviewed_at": None}
+        review["last_seen_at"] = stamp
+        reviews[(project, post["url"])] = review
+    save_reviews(reviews)
     print(f"-- {len(ranked)} matching posts")
+
+
+def cmd_review(args):
+    project = project_name(args.project)
+    if args.url not in load():
+        sys.exit(f"unknown post: {args.url}")
+    if args.status == "later" and not args.until:
+        sys.exit("status later needs --until YYYY-MM-DD")
+    reviews = load_reviews()
+    stamp = now()
+    review = reviews.get((project, args.url), {"url": args.url, "project": project})
+    review.update(status=args.status, reviewed_at=stamp, last_seen_at=stamp)
+    if args.note is not None:
+        review["note"] = args.note
+    if args.status == "later":
+        review["until"] = args.until
+    else:
+        review.pop("until", None)
+    reviews[(project, args.url)] = review
+    save_reviews(reviews)
+    print(f"reviewed {args.url} in {project}: {args.status}")
+
+
+def cmd_inbox(args):
+    project = project_name(args.project)
+    posts = load()
+    due = today()
+    pending = [
+        review for (p, _), review in load_reviews().items()
+        if p == project and (
+            review["status"] in TRIAGE
+            or (review["status"] == "later" and review.get("until", "9999") <= due)
+        )
+    ]
+    pending.sort(key=lambda r: (STATUSES.index(r["status"]), r.get("last_seen_at") or ""))
+    for review in pending[: args.limit]:
+        post = posts.get(review["url"], {})
+        seen = (review.get("last_seen_at") or "")[:10]
+        print(f"{review['status']} {review['url']}  seen {seen}\n    {snippet(post)}")
+    print(f"-- {len(pending)} to triage in {project}")
+
+
+def cmd_used(args):
+    rows = sorted((r for (_, u), r in load_reviews().items() if u == args.url), key=lambda r: r["project"])
+    if not rows:
+        print("not reviewed in any project")
+        return
+    for review in rows:
+        date = (review.get("reviewed_at") or review.get("last_seen_at") or "")[:10]
+        print(f"{review['project']}  {review['status']}  {date}  {review.get('note', '')}".rstrip())
 
 
 def cmd_stats(_args):
@@ -200,7 +357,25 @@ def main():
     search = sub.add_parser("search")
     search.add_argument("terms", nargs="+")
     search.add_argument("--limit", type=int, default=30)
+    search.add_argument("--project")
     search.set_defaults(func=cmd_search)
+
+    review = sub.add_parser("review")
+    review.add_argument("url")
+    review.add_argument("--status", required=True, choices=[s for s in STATUSES if s != "new"])
+    review.add_argument("--note")
+    review.add_argument("--until", help="YYYY-MM-DD, required with --status later")
+    review.add_argument("--project")
+    review.set_defaults(func=cmd_review)
+
+    inbox = sub.add_parser("inbox")
+    inbox.add_argument("--limit", type=int, default=50)
+    inbox.add_argument("--project")
+    inbox.set_defaults(func=cmd_inbox)
+
+    used = sub.add_parser("used")
+    used.add_argument("url")
+    used.set_defaults(func=cmd_used)
 
     resolve = sub.add_parser("resolve")
     resolve.add_argument("--pattern", default="t.co/")

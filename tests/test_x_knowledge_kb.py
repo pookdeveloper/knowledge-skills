@@ -125,6 +125,118 @@ class KnowledgeBaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unknown post", result.stderr)
 
+    # ------------------------------------------------------------- per-project reviews
+    A, B = "https://x.com/a/status/1", "https://x.com/b/status/2"
+
+    def ingest_two(self):
+        posts = self.write("p.json", [
+            {"url": self.A, "text": "order book heatmap"},
+            {"url": self.B, "text": "order book depth"},
+        ])
+        self.run_kb("ingest", posts, "--source", "bookmarks")
+
+    def reviews(self):
+        lines = (self.dir / "kb" / "reviews.jsonl").read_text(encoding="utf-8").splitlines()
+        return {(r["project"], r["url"]): r for r in map(json.loads, lines)}
+
+    def test_one_post_keeps_a_separate_review_per_project(self):
+        self.ingest_two()
+        out = self.run_kb("review", self.A, "--status", "applied", "--note", "cost model", "--project", "o/one").stdout
+        self.run_kb("review", self.A, "--status", "rejected", "--project", "o/two")
+
+        self.assertEqual(out.strip(), f"reviewed {self.A} in o/one: applied")
+        stored = self.reviews()
+        self.assertEqual(stored[("o/one", self.A)]["status"], "applied")
+        self.assertEqual(stored[("o/one", self.A)]["note"], "cost model")
+        self.assertEqual(stored[("o/two", self.A)]["status"], "rejected")
+        for review in stored.values():
+            self.assertEqual(review["reviewed_at"], review["last_seen_at"])
+        used = self.run_kb("used", self.A).stdout.splitlines()
+        self.assertEqual(len(used), 2)
+        self.assertTrue(used[0].startswith("o/one  applied  20"))
+        self.assertTrue(used[0].endswith("cost model"))
+        self.assertTrue(used[1].startswith("o/two  rejected  20"))
+        self.assertEqual(self.run_kb("used", self.B).stdout.strip(), "not reviewed in any project")
+        self.assertEqual(len(self.stored()), 2)  # the post itself is stored once
+
+    def test_review_rejects_unknown_posts_and_later_without_a_date(self):
+        self.ingest_two()
+        unknown = self.run_kb("review", "https://x.com/z/status/9", "--status", "relevant", "--project", "p", check=False)
+        self.assertEqual(unknown.returncode, 1)
+        self.assertIn("unknown post", unknown.stderr)
+        later = self.run_kb("review", self.A, "--status", "later", "--project", "p", check=False)
+        self.assertEqual(later.returncode, 1)
+        self.assertIn("--until", later.stderr)
+        bad = self.run_kb("review", self.A, "--status", "maybe", "--project", "p", check=False)
+        self.assertEqual(bad.returncode, 2)
+
+    def test_search_hides_this_projects_rejects_and_ranks_posts_applied_elsewhere_first(self):
+        self.ingest_two()
+        self.run_kb("review", self.B, "--status", "applied", "--project", "o/other")
+        self.run_kb("review", self.A, "--status", "relevant", "--project", "o/here")
+
+        out = self.run_kb("search", "order", "book", "--project", "o/here").stdout.splitlines()
+        self.assertEqual(out[0], f"2/2 {self.B} [applied in o/other]")
+        self.assertEqual(out[2], f"2/2 {self.A} [relevant]")
+
+        self.run_kb("review", self.A, "--status", "rejected", "--project", "o/here")
+        out = self.run_kb("search", "order", "--project", "o/here").stdout
+        self.assertNotIn(self.A, out)
+        self.assertIn(self.A, self.run_kb("search", "order", "--project", "o/other").stdout)
+
+    def test_search_records_when_each_shown_post_was_last_seen(self):
+        self.ingest_two()
+        self.run_kb("review", self.A, "--status", "relevant", "--project", "p")
+        before = self.reviews()[("p", self.A)]
+
+        self.run_kb("search", "heatmap", "--project", "p")
+
+        after = self.reviews()
+        self.assertEqual(after[("p", self.A)]["status"], "relevant")
+        self.assertEqual(after[("p", self.A)]["reviewed_at"], before["reviewed_at"])
+        self.assertGreaterEqual(after[("p", self.A)]["last_seen_at"], before["last_seen_at"])
+        self.assertNotIn(("p", self.B), after)  # not shown, not recorded
+        self.run_kb("search", "depth", "--project", "p")
+        self.assertEqual(self.reviews()[("p", self.B)]["status"], "new")
+
+    def test_inbox_lists_new_relevant_and_due_later_posts_of_this_project(self):
+        posts = [{"url": f"https://x.com/u/status/{i}", "text": f"post {i}"} for i in range(6)]
+        self.run_kb("ingest", self.write("p.json", posts), "--source", "bookmarks")
+        url = [p["url"] for p in posts]
+        self.run_kb("search", "post", "--project", "p")  # all six become "new"
+        self.run_kb("review", url[1], "--status", "relevant", "--project", "p")
+        self.run_kb("review", url[2], "--status", "applied", "--project", "p")
+        self.run_kb("review", url[3], "--status", "rejected", "--project", "p")
+        self.run_kb("review", url[4], "--status", "later", "--until", "2000-01-01", "--project", "p")
+        self.run_kb("review", url[5], "--status", "later", "--until", "2999-01-01", "--project", "p")
+
+        out = self.run_kb("inbox", "--project", "p").stdout.splitlines()
+
+        listed = [line.split()[1] for line in out if line.startswith(("new", "relevant", "later"))]
+        self.assertEqual(sorted(listed), sorted([url[0], url[1], url[4]]))
+        self.assertEqual(out[-1], "-- 3 to triage in p")
+        self.assertEqual(self.run_kb("inbox", "--project", "empty").stdout.strip(), "-- 0 to triage in empty")
+
+    def test_project_defaults_to_the_git_remote_then_the_folder_name(self):
+        self.ingest_two()
+        clone = self.dir / "clone"
+        clone.mkdir()
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", "git@github.com:Owner/Repo.git"], check=True)
+        plain = self.dir / "plain-folder"
+        plain.mkdir()
+
+        def review_in(cwd, url):
+            return subprocess.run(
+                [sys.executable, str(KB), "review", url, "--status", "relevant"],
+                env=self.env, cwd=cwd, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+        self.assertEqual(review_in(clone, self.A), f"reviewed {self.A} in Owner/Repo: relevant")
+        self.assertEqual(review_in(plain, self.B), f"reviewed {self.B} in plain-folder: relevant")
+        subprocess.run(["git", "-C", str(clone), "remote", "set-url", "origin", "https://github.com/Owner/Repo.git"], check=True)
+        self.assertEqual(review_in(clone, self.B), f"reviewed {self.B} in Owner/Repo: relevant")
+
 
 if __name__ == "__main__":
     unittest.main()

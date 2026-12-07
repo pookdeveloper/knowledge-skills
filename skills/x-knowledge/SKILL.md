@@ -26,6 +26,9 @@ Use when the user wants to sync their saved X posts, or research which saved pos
 | `kb.py stats` shows 0 posts, or user asks to sync | Run Sync, then Research |
 | KB has posts | Research only; offer a sync if the newest `ingested_at` is over 7 days old |
 | Post already `[enriched]` | Reuse its details; do not reopen it |
+| Post flagged `[applied in <project>]` | Already used elsewhere: read its `kb.py used <url>` notes first, it is a strong candidate |
+| Post `[relevant]` or `[applied]` here | Already triaged for this repo; reuse it, do not ask again |
+| User asks what is pending here | `kb.py inbox` |
 
 ## Execution Steps
 
@@ -46,6 +49,12 @@ Research:
    - `quote_url`: open it when the quoted post carries the substance.
 4. `kb.py enrich <url> <json>` with `{"summary","repos","verdict","topics":[...]}`; topics are short, reusable, lowercase.
 5. Write the research doc: worth evaluating (what, fit, caveats), not worth pursuing (table), recommendation.
+6. Record this repo's triage, never another repo's: `kb.py review <url> --status relevant|rejected` for each candidate (`--note` with the one-line fit or the reason). When the user confirms something was used here, `--status applied --note "<where>"`; to revisit later, `--status later --until YYYY-MM-DD`.
+
+Triage (posts are shared by every repo; each repo keeps its own status):
+- `search` hides this repo's `rejected` posts, records `last_seen_at`, and marks posts it shows for the first time as `new`.
+- `inbox` lists this repo's `new`, `relevant` and due `later` posts; `used <url>` lists every repo that reviewed a post.
+- The repo is detected from the git remote (`owner/repo`), so worktrees and clones share their reviews; pass `--project` to override.
 
 ## Output Contract
 
@@ -53,5 +62,5 @@ Posts scanned and matched, the doc path, top candidates with one-line fit, and o
 
 ## References
 
-- `scripts/kb.py` — KB commands: ingest, resolve, enrich, search, topics, stats.
+- `scripts/kb.py` — KB commands: ingest, resolve, enrich, search, review, inbox, used, topics, stats.
 - `assets/scrape.js` (timeline: text, links, card, quote, media, article), `assets/dump.js` (bulk read), `assets/thread.js` (one post: author thread and replies).
