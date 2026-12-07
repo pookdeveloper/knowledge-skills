@@ -34,6 +34,50 @@ and pins the commit in the project's `skills-lock.json`. Install one skill with
 
 While developing, install from your clone instead: `npx skills add ./knowledge-skills`.
 
+## Update
+
+Installed skills do not update on their own. Pull the latest version with:
+
+```bash
+npx skills update -g
+```
+
+Add `--discover` to also install skills added to this repo since your last install:
+
+```bash
+npx skills update -g --discover
+```
+
+Drop `-g` to update project-level installs instead.
+
+## Usage
+
+Ask Claude Code in plain language; the skills trigger in English or Spanish.
+
+`x-knowledge` (needs Chrome with the Claude in Chrome extension and an X session already logged in):
+
+```text
+Sync my X bookmarks into the knowledge base
+```
+
+```text
+Research my saved X posts that are relevant to this repo
+```
+
+```text
+Which X posts are still pending review in this project?
+```
+
+`video-knowledge`:
+
+```text
+Transcribe this YouTube video and add it to the knowledge base: https://youtube.com/watch?v=...
+```
+
+```text
+Extract the key frames from this Instagram reel and document what they show: https://instagram.com/reel/...
+```
+
 ## Requirements
 
 - Claude Code with the Claude in Chrome extension running in Google Chrome.
